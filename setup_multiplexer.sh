@@ -2,24 +2,34 @@
 # ---------------------------------------------------------------------------
 # PCA9547 (multiplexer I2C, 8 canais) — activacao GENERICA em qualquer Linux
 #
-# Nao recompila kernel nem toca em device tree. O modulo i2c-mux-pca954x ja
-# vem pronto na generalidade dos kernels de distribuicao (Ubuntu, Debian,
-# Armbian, Raspberry Pi OS, etc.), seja qual for o SoC por baixo. A ligacao
-# do chip ao driver e feita EM RUNTIME atraves do sysfs:
+# Nao recompila kernel nem toca em device tree. O driver i2c-mux-pca954x ja
+# vem na generalidade dos kernels de distribuicao (como modulo ou builtin),
+# seja qual for o SoC. A ligacao do chip ao driver e feita em runtime via
+# sysfs:
 #
 #   echo pca9547 0x70 > /sys/bus/i2c/devices/i2c-N/new_device
 #
-# Isto e o que o kernel chama "instanciacao manual de dispositivo I2C" e e
-# a forma standard de o fazer quando o dispositivo nao esta descrito no
-# device tree/ACPI da placa. Funciona em qualquer barramento i2c-dev
-# exposto pelo kernel, seja ele Amlogic, Rockchip, Broadcom, x86, etc.
+# DIFERENCA IMPORTANTE FACE A VERSAO ANTERIOR:
+#   O driver, quando instanciado por sysfs, NAO verifica se o chip existe —
+#   cria os 8 canais na mesma e eles ficam la mesmo com o mux desligado.
+#   Este script SONDA o endereco antes de instanciar, e a unidade systemd
+#   criada pelo --persist faz o mesmo no arranque. Resultado:
+#
+#     mux ligado   no arranque -> sonda encontra -> canais aparecem
+#     mux desligado no arranque -> sonda nao encontra -> canais NAO aparecem
+#
+#   Limitacao honesta: se desligares o mux com a placa ja a correr, os canais
+#   ficam ate ao proximo arranque ou ate correres --unbind. Nem este metodo
+#   nem um overlay de device tree detectam remocao a quente.
 #
 # Uso:
 #   sudo ./setup_multiplexer.sh                  # auto-detecta o barramento
-#   sudo ./setup_multiplexer.sh --bus 1          # forca /dev/i2c-1
+#   sudo ./setup_multiplexer.sh --bus 0          # forca /dev/i2c-0
 #   sudo ./setup_multiplexer.sh --addr 0x71      # outro endereco do chip
-#   sudo ./setup_multiplexer.sh --persist        # cria unidade systemd
-#   sudo ./setup_multiplexer.sh --unbind --bus 1 # remove a instancia
+#   sudo ./setup_multiplexer.sh --bus 0 --persist  # + arranque automatico
+#   sudo ./setup_multiplexer.sh --unbind --bus 0 # remove a instancia
+#   sudo ./setup_multiplexer.sh --unpersist      # remove o arranque automatico
+#   sudo ./setup_multiplexer.sh --force --bus 0  # instancia sem sondar
 # ---------------------------------------------------------------------------
 set -euo pipefail
 
@@ -27,7 +37,14 @@ CHIP="pca9547"
 ADDR="0x70"
 BUS=""
 PERSIST=0
+UNPERSIST=0
 UNBIND=0
+FORCE=0
+BOOT=0
+
+UNIT_NAME="i2c-mux-${CHIP}.service"
+UNIT="/etc/systemd/system/$UNIT_NAME"
+SELF="$(readlink -f "$0")"
 
 ok()   { printf '  \033[32m[OK]\033[0m %s\n' "$*"; }
 info() { printf '  \033[36m[..]\033[0m %s\n' "$*"; }
@@ -37,136 +54,191 @@ step() { printf '\n\033[1m== %s ==\033[0m\n' "$*"; }
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --bus)     BUS="$2"; shift 2 ;;
-        --addr)    ADDR="$2"; shift 2 ;;
-        --chip)    CHIP="$2"; shift 2 ;;
-        --persist) PERSIST=1; shift ;;
-        --unbind)  UNBIND=1; shift ;;
+        --bus)       BUS="$2"; shift 2 ;;
+        --addr)      ADDR="$2"; shift 2 ;;
+        --chip)      CHIP="$2"; shift 2 ;;
+        --persist)   PERSIST=1; shift ;;
+        --unpersist) UNPERSIST=1; shift ;;
+        --unbind)    UNBIND=1; shift ;;
+        --force)     FORCE=1; shift ;;
+        --boot)      BOOT=1; shift ;;
         -h|--help)
-            grep '^#' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+            sed -n '2,/^# ----/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) die "Argumento desconhecido: $1 (usa --help)" ;;
     esac
 done
 
 [ "$(id -u)" -eq 0 ] || die "Corre como root (sudo)."
 
+ADDR_DEC="$((ADDR))"
+ADDR_2HEX="$(printf '%02x' "$ADDR_DEC")"
+
+# Sonda um endereco unico num barramento. Devolve 0 se algo responde
+# (incluindo 'UU', ou seja, ja reclamado por um driver).
+probe_addr() {
+    local bus="$1" out
+    out="$(i2cdetect -y "$bus" "$ADDR_DEC" "$ADDR_DEC" 2>/dev/null)" || return 1
+    printf '%s\n' "$out" | tail -n +2 | sed 's/^[0-9a-fA-F]*://' \
+        | grep -qiE "($ADDR_2HEX|UU)"
+}
+
 # --------------------------------------------------------------------------
-step "1/5  Ferramentas e modulo"
+# --unpersist: remover so o arranque automatico
+# --------------------------------------------------------------------------
+if [ "$UNPERSIST" -eq 1 ]; then
+    if [ -f "$UNIT" ]; then
+        systemctl disable --now "$UNIT_NAME" >/dev/null 2>&1 || true
+        rm -f "$UNIT"
+        systemctl daemon-reload
+        ok "arranque automatico removido ($UNIT)"
+    else
+        info "nao havia unidade $UNIT para remover"
+    fi
+    exit 0
+fi
+
+# --------------------------------------------------------------------------
+step "1/5  Ferramentas e driver"
 command -v i2cdetect >/dev/null || die "i2c-tools nao instalado. Ex.: apt install i2c-tools"
 
-if lsmod | grep -q '^i2c_mux_pca954x'; then
-    ok "modulo i2c-mux-pca954x ja carregado"
+if lsmod 2>/dev/null | grep -q '^i2c_mux_pca954x'; then
+    ok "modulo i2c-mux-pca954x carregado"
+elif [ -d /sys/module/i2c_mux_pca954x ]; then
+    ok "driver embutido no kernel (builtin)"
 elif modprobe i2c-mux-pca954x 2>/dev/null; then
     ok "modulo i2c-mux-pca954x carregado agora"
-elif [ -d /sys/module/i2c_mux_pca954x ]; then
-    ok "driver embutido no kernel (built-in)"
 else
-    die "modulo i2c-mux-pca954x indisponivel neste kernel.
-         'modinfo i2c-mux-pca954x' para confirmar. Se nao existir de todo,
-         so resta compilar (CONFIG_I2C_MUX + CONFIG_I2C_MUX_PCA954x=m),
-         o que volta a ser especifico da tua arvore de kernel."
+    die "driver i2c-mux-pca954x indisponivel neste kernel.
+         Confirma com: modinfo i2c-mux-pca954x"
 fi
 
 # --------------------------------------------------------------------------
 step "2/5  Barramento I2C"
-ADDR_DEC="$((ADDR))"
-ADDR_2HEX="$(printf '%02x' "$ADDR_DEC")"
+
+# Em modo --boot o barramento pode ainda nao existir; espera um pouco.
+if [ "$BOOT" -eq 1 ] && [ -n "$BUS" ]; then
+    for _ in $(seq 1 20); do
+        [ -d "/sys/bus/i2c/devices/i2c-$BUS" ] && break
+        sleep 0.5
+    done
+fi
 
 if [ -z "$BUS" ]; then
     info "nenhum --bus indicado, a sondar todos os barramentos por $ADDR"
     for dev in /sys/bus/i2c/devices/i2c-*; do
-        n="$(basename "$dev" | tr -dc '0-9')"
-        if i2cdetect -y "$n" 2>/dev/null | grep -qi -- "$ADDR_2HEX"; then
+        [ -e "$dev/new_device" ] || continue
+        n="$(basename "$dev" | sed 's/^i2c-//')"
+        if probe_addr "$n"; then
             BUS="$n"
             break
         fi
     done
-    [ -n "$BUS" ] || die "Nenhum barramento respondeu em $ADDR.
-         Lista os existentes com 'i2cdetect -l' e indica um com --bus N,
-         ou confirma que o chip esta bem ligado e alimentado."
+    [ -n "$BUS" ] || die "Nada respondeu em $ADDR em nenhum barramento.
+         O mux esta ligado e alimentado? Confirma com: i2cdetect -y <N>
+         Os pinos A0/A1/A2 do PCA9547 podem po-lo entre 0x70 e 0x77."
 fi
+
 DEV="/sys/bus/i2c/devices/i2c-$BUS"
-[ -d "$DEV" ] || die "$DEV nao existe. 'i2cdetect -l' para ver os barramentos validos."
+[ -d "$DEV" ] || die "$DEV nao existe. 'i2cdetect -l' para ver os validos."
 ok "a usar /dev/i2c-$BUS"
 
-# --------------------------------------------------------------------------
-step "3/5  ${UNBIND:+Remover}${UNBIND:-Instanciar} dispositivo"
 INSTANCE_PATH="$DEV/$BUS-00$ADDR_2HEX"
 
+# --------------------------------------------------------------------------
 if [ "$UNBIND" -eq 1 ]; then
+    step "3/5  Remover dispositivo"
     [ -e "$DEV/delete_device" ] || die "delete_device nao existe em $DEV."
-    echo "$ADDR" > "$DEV/delete_device" 2>/dev/null \
-        || die "Falha a remover $CHIP de i2c-$BUS/$ADDR. Estava mesmo instanciado?"
-    ok "instancia removida de i2c-$BUS/$ADDR"
+    if [ ! -e "$INSTANCE_PATH" ]; then
+        info "nao ha instancia em $INSTANCE_PATH — nada a remover"
+        exit 0
+    fi
+    echo "$ADDR" > "$DEV/delete_device" \
+        || die "Falha a remover $CHIP de i2c-$BUS/$ADDR."
+    ok "instancia removida; os canais i2c-mux devem ter desaparecido"
     exit 0
 fi
 
+# --------------------------------------------------------------------------
+step "3/5  Sondar e instanciar"
+
 if [ -e "$INSTANCE_PATH" ]; then
-    warn "ja existe uma instancia em $INSTANCE_PATH — nao volto a criar."
+    ok "ja instanciado em $INSTANCE_PATH — nada a fazer"
+elif [ "$FORCE" -eq 0 ] && ! probe_addr "$BUS"; then
+    MSG="nada responde em $ADDR no i2c-$BUS — o mux nao esta ligado."
+    if [ "$BOOT" -eq 1 ]; then
+        # No arranque isto e um resultado legitimo, nao um erro:
+        # sem mux ligado, nao se criam canais fantasma.
+        info "$MSG Nada instanciado."
+        exit 0
+    fi
+    die "$MSG
+         Liga-o e tenta outra vez, ou usa --force para instanciar mesmo assim
+         (mas isso cria os 8 canais sem chip do outro lado)."
 else
     echo "$CHIP $ADDR" > "$DEV/new_device" \
-        || die "Falha a escrever em $DEV/new_device.
-             Confirma endereco e barramento; ou instancia ja existe com outro nome."
+        || die "Falha a escrever em $DEV/new_device."
     ok "$CHIP instanciado em i2c-$BUS/$ADDR"
 fi
 
 # --------------------------------------------------------------------------
 step "4/5  Verificacao"
 sleep 0.3
-if dmesg | tail -n 50 | grep -qi "pca954"; then
-    ok "kernel confirma o probe (ver 'dmesg | grep -i pca954' para detalhe)"
+
+CHANNELS=0
+[ -d "$INSTANCE_PATH" ] && \
+    CHANNELS="$(find "$INSTANCE_PATH" -maxdepth 1 -type d -name 'i2c-*' 2>/dev/null | wc -l)"
+
+if [ "$CHANNELS" -eq 8 ]; then
+    ok "8 canais criados sob $INSTANCE_PATH"
 else
-    warn "nada recente em dmesg sobre pca954 — pode ser normal se o buffer ja rodou."
+    warn "esperava 8 canais, encontrei $CHANNELS."
 fi
 
-N_NEW="$(ls /dev/i2c-* 2>/dev/null | wc -l)"
-info "barramentos i2c-dev actualmente visiveis: $N_NEW"
-ls /dev/i2c-* 2>/dev/null || true
-
-if [ -d "$INSTANCE_PATH" ]; then
-    CHANNELS="$(find "$INSTANCE_PATH" -maxdepth 1 -type d -name 'i2c-*' | wc -l)"
-    [ "$CHANNELS" -eq 8 ] && ok "8 canais criados sob $INSTANCE_PATH" \
-        || warn "esperava 8 canais, encontrei $CHANNELS. Confirma o chip/variante."
-else
-    warn "nao encontrei $INSTANCE_PATH para contar canais — confirma manualmente com 'ls /dev/i2c-*'."
-fi
+info "adaptadores i2c-mux visiveis:"
+i2cdetect -l 2>/dev/null | grep -i mux || warn "nenhum adaptador mux listado"
 
 # --------------------------------------------------------------------------
-step "5/5  Persistencia (opcional)"
+step "5/5  Arranque automatico"
 if [ "$PERSIST" -eq 1 ]; then
-    UNIT=/etc/systemd/system/i2c-mux-pca9547.service
     cat > "$UNIT" <<EOF
 [Unit]
-Description=Instancia o mux I2C $CHIP em i2c-$BUS/$ADDR
-After=sysinit.target
-DefaultDependencies=no
+Description=Instancia o mux I2C $CHIP em i2c-$BUS/$ADDR, se estiver presente
+After=systemd-udev-settle.service
+Wants=systemd-udev-settle.service
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c 'echo $CHIP $ADDR > $DEV/new_device'
+ExecStart=$SELF --boot --bus $BUS --addr $ADDR --chip $CHIP
 RemainAfterExit=yes
 
 [Install]
-WantedBy=sysinit.target
+WantedBy=multi-user.target
 EOF
     systemctl daemon-reload
-    systemctl enable i2c-mux-pca9547.service >/dev/null
-    ok "unidade systemd criada e activada: $UNIT
-         (o caminho /dev/i2c-$BUS assume-se estavel entre arranques;
-         confirma isso na tua placa antes de confiar cegamente nisto)"
-else
-    info "sem --persist: a instanciacao perde-se no proximo reboot.
-         Corre este script outra vez, ou repete com --persist."
+    systemctl enable "$UNIT_NAME" >/dev/null
+    ok "unidade criada e activada: $UNIT
+         No arranque ela SONDA primeiro. Sem mux ligado, nao cria nada.
+         Para remover:  sudo $SELF --unpersist"
+elif [ "$BOOT" -eq 0 ]; then
+    info "sem --persist: isto perde-se no proximo reboot."
 fi
 
+if [ "$BOOT" -eq 0 ]; then
 cat <<FIM
 
-  Feito. Verificacao rapida:
+  Comportamento a partir de agora:
 
-    ls /dev/i2c-*                 # deviam aparecer mais 8 entradas
-    i2cdetect -l                  # os novos aparecem como "i2c-mux"
-    i2cdetect -y <N>               # sonda um dos canais novos, N e o numero do canal
+    mux ligado    + reboot  ->  canais aparecem
+    mux desligado + reboot  ->  canais NAO aparecem
+    mux desligado sem reboot->  canais ficam ate --unbind ou reboot
 
-  Para desfazer:  sudo $0 --unbind --bus $BUS --addr $ADDR
+  Testar a comutacao a serio (liga um sensor a um canal):
+
+    i2cdetect -l              # ve o numero dos canais (chan_id 0..7)
+    sudo i2cdetect -y <N>     # o sensor so deve aparecer no canal certo
+
+  Desfazer:  sudo $SELF --unbind --bus $BUS
+             sudo $SELF --unpersist
 
 FIM
+fi
