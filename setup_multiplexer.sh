@@ -1,143 +1,172 @@
 #!/bin/bash
 # ---------------------------------------------------------------------------
-# PCA9547 no ODROID-C4 — instalacao do driver I2C mux
+# PCA9547 (multiplexer I2C, 8 canais) — activacao GENERICA em qualquer Linux
 #
-# Correcao principal face a versao anterior:
-#   ./scripts/config CONVERTE O SIMBOLO PARA MAIUSCULAS por defeito.
-#   O simbolo real do kernel e  CONFIG_I2C_MUX_PCA954x  (x MINUSCULO).
-#   Sem --keep-case era escrito CONFIG_I2C_MUX_PCA954X (X maiusculo), que nao
-#   existe no Kconfig; o 'make olddefconfig' descartava-o EM SILENCIO e o
-#   driver nunca era compilado, sem qualquer erro no terminal.
+# Nao recompila kernel nem toca em device tree. O modulo i2c-mux-pca954x ja
+# vem pronto na generalidade dos kernels de distribuicao (Ubuntu, Debian,
+# Armbian, Raspberry Pi OS, etc.), seja qual for o SoC por baixo. A ligacao
+# do chip ao driver e feita EM RUNTIME atraves do sysfs:
 #
-# Este script falha alto e cedo em vez de continuar em silencio.
+#   echo pca9547 0x70 > /sys/bus/i2c/devices/i2c-N/new_device
+#
+# Isto e o que o kernel chama "instanciacao manual de dispositivo I2C" e e
+# a forma standard de o fazer quando o dispositivo nao esta descrito no
+# device tree/ACPI da placa. Funciona em qualquer barramento i2c-dev
+# exposto pelo kernel, seja ele Amlogic, Rockchip, Broadcom, x86, etc.
+#
+# Uso:
+#   sudo ./setup_multiplexer.sh                  # auto-detecta o barramento
+#   sudo ./setup_multiplexer.sh --bus 1          # forca /dev/i2c-1
+#   sudo ./setup_multiplexer.sh --addr 0x71      # outro endereco do chip
+#   sudo ./setup_multiplexer.sh --persist        # cria unidade systemd
+#   sudo ./setup_multiplexer.sh --unbind --bus 1 # remove a instancia
 # ---------------------------------------------------------------------------
 set -euo pipefail
 
-DTB="/media/boot/amlogic/meson64_odroidc4.dtb"
-I2C_BUS="/soc/cbus@ffd00000/i2c@1d000"
-MUX="$I2C_BUS/i2c-mux@70"
-JOBS="$(nproc)"
+CHIP="pca9547"
+ADDR="0x70"
+BUS=""
+PERSIST=0
+UNBIND=0
 
 ok()   { printf '  \033[32m[OK]\033[0m %s\n' "$*"; }
 info() { printf '  \033[36m[..]\033[0m %s\n' "$*"; }
+warn() { printf '  \033[33m[AVISO]\033[0m %s\n' "$*"; }
 die()  { printf '  \033[31m[ERRO]\033[0m %s\n' "$*" >&2; exit 1; }
 step() { printf '\n\033[1m== %s ==\033[0m\n' "$*"; }
 
-# --------------------------------------------------------------------------
-step "1/7  Ambiente"
-sudo apt-get update -qq
-sudo apt-get install -y -qq libncurses5-dev libncursesw5-dev device-tree-compiler git bc
-command -v fdtput >/dev/null || die "fdtput nao encontrado (pacote device-tree-compiler)."
-mountpoint -q /media/boot || die "/media/boot nao esta montado. Monta a particao de arranque primeiro."
-ok "dependencias e /media/boot prontos"
-
-# --------------------------------------------------------------------------
-step "2/7  Codigo-fonte"
-if [ -d linux/.git ]; then
-    info "pasta 'linux' ja existe, a reutilizar"
-else
-    git clone --depth 1 https://github.com/hardkernel/linux.git -b odroidg12-4.9.y
-fi
-cd linux
-
-DEFCONFIG=odroidc4_defconfig
-[ -f "arch/arm64/configs/$DEFCONFIG" ] || DEFCONFIG=odroidg12_defconfig
-[ -f "arch/arm64/configs/$DEFCONFIG" ] || die "Nenhum defconfig do ODROID encontrado em arch/arm64/configs/"
-ok "defconfig a usar: $DEFCONFIG"
-
-# --------------------------------------------------------------------------
-step "3/7  Configuracao do kernel"
-make "$DEFCONFIG" >/dev/null
-
-# I2C_MUX primeiro: o menu "Multiplexer I2C Chip support" em
-# drivers/i2c/muxes/Kconfig tem 'depends on I2C_MUX'. Sem ele, o simbolo do
-# PCA954x nem sequer e visivel e e descartado na mesma.
-./scripts/config --keep-case -e CONFIG_I2C
-./scripts/config --keep-case -e CONFIG_I2C_CHARDEV
-./scripts/config --keep-case -e CONFIG_I2C_MUX
-./scripts/config --keep-case -m CONFIG_I2C_MUX_PCA954x
-
-make olddefconfig >/dev/null
-
-# GUARDA CRITICA — e exatamente aqui que a versao anterior falhava calada.
-grep -q '^CONFIG_I2C_MUX=[ym]$'            .config || die "CONFIG_I2C_MUX nao ficou activo."
-grep -q '^CONFIG_I2C_MUX_PCA954x=[ym]$'    .config \
-    || die "CONFIG_I2C_MUX_PCA954x nao sobreviveu ao olddefconfig.
-         Confirma que escreveste o simbolo com 'x' MINUSCULO e com --keep-case.
-         Valor actual: $(grep -i 'PCA954' .config || echo '<ausente>')"
-ok "$(grep -E '^CONFIG_(I2C_MUX|I2C_MUX_PCA954x)=' .config | tr '\n' ' ')"
-
-# --------------------------------------------------------------------------
-step "4/7  Compilacao  (~45 min)"
-# Alvos explicitos: nem todas as arvores constroem dtbs com o alvo por defeito.
-make -j"$JOBS" Image.gz dtbs modules
-
-MODKO=drivers/i2c/muxes/i2c-mux-pca954x.ko
-[ -f "$MODKO" ] || die "$MODKO nao foi gerado — o driver nao entrou na compilacao."
-ok "modulo compilado: $MODKO"
-
-sudo make modules_install >/dev/null
-ok "modulos instalados em /lib/modules/$(make -s kernelrelease)"
-
-# --------------------------------------------------------------------------
-step "5/7  Imagem de arranque"
-sudo cp -f arch/arm64/boot/Image.gz /media/boot/
-sudo cp -f arch/arm64/boot/dts/amlogic/meson64_odroidc4.dtb "$DTB"
-ok "Image.gz e .dtb copiados"
-
-# --------------------------------------------------------------------------
-step "6/7  Device Tree"
-sudo cp -f "$DTB" "${DTB}.bak.$(date +%Y%m%d-%H%M%S)"
-ok "backup do .dtb criado"
-
-# O no do barramento pai tem mesmo de existir, senao o fdtput cria uma
-# hierarquia fantasma que nunca faz probe.
-fdtget "$DTB" "$I2C_BUS" compatible >/dev/null 2>&1 \
-    || die "O no $I2C_BUS nao existe neste .dtb. Confirma o caminho com:
-         fdtget -l $DTB /soc/cbus@ffd00000"
-
-BUS_STATUS="$(fdtget "$DTB" "$I2C_BUS" status 2>/dev/null || echo 'okay')"
-[ "$BUS_STATUS" = "okay" ] || die "O barramento $I2C_BUS esta '$BUS_STATUS'.
-         Poe-lo a okay:  sudo fdtput -t s $DTB $I2C_BUS status okay"
-ok "barramento pai existe e esta okay"
-
-sudo fdtput -c "$DTB" "$MUX"
-sudo fdtput -t s "$DTB" "$MUX" compatible "nxp,pca9547"
-sudo fdtput -t x "$DTB" "$MUX" reg 0x70
-sudo fdtput -t x "$DTB" "$MUX" '#address-cells' 0x1
-sudo fdtput -t x "$DTB" "$MUX" '#size-cells' 0x0
-# Propriedade booleana: so faz sentido NO NO DO MUX, nao nos canais filhos.
-sudo fdtput "$DTB" "$MUX" i2c-mux-idle-disconnect
-
-for i in {0..7}; do
-    sudo fdtput -c "$DTB" "$MUX/i2c@$i"
-    sudo fdtput -t x "$DTB" "$MUX/i2c@$i" reg "$i"
-    sudo fdtput -t x "$DTB" "$MUX/i2c@$i" '#address-cells' 0x1
-    sudo fdtput -t x "$DTB" "$MUX/i2c@$i" '#size-cells' 0x0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --bus)     BUS="$2"; shift 2 ;;
+        --addr)    ADDR="$2"; shift 2 ;;
+        --chip)    CHIP="$2"; shift 2 ;;
+        --persist) PERSIST=1; shift ;;
+        --unbind)  UNBIND=1; shift ;;
+        -h|--help)
+            grep '^#' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) die "Argumento desconhecido: $1 (usa --help)" ;;
+    esac
 done
-ok "no do mux e 8 canais escritos"
 
-# Releitura de confirmacao
-[ "$(fdtget "$DTB" "$MUX" compatible)" = "nxp,pca9547" ] || die "compatible nao ficou gravado."
-fdtget "$DTB" "$MUX/i2c@7" reg >/dev/null || die "canal i2c@7 nao ficou gravado."
-ok "device tree verificada por releitura"
+[ "$(id -u)" -eq 0 ] || die "Corre como root (sudo)."
 
 # --------------------------------------------------------------------------
-step "7/7  Concluir"
-sudo sync
-cat <<'FIM'
+step "1/5  Ferramentas e modulo"
+command -v i2cdetect >/dev/null || die "i2c-tools nao instalado. Ex.: apt install i2c-tools"
 
-  Instalacao concluida. Reinicia com:  sudo reboot
+if lsmod | grep -q '^i2c_mux_pca954x'; then
+    ok "modulo i2c-mux-pca954x ja carregado"
+elif modprobe i2c-mux-pca954x 2>/dev/null; then
+    ok "modulo i2c-mux-pca954x carregado agora"
+elif [ -d /sys/module/i2c_mux_pca954x ]; then
+    ok "driver embutido no kernel (built-in)"
+else
+    die "modulo i2c-mux-pca954x indisponivel neste kernel.
+         'modinfo i2c-mux-pca954x' para confirmar. Se nao existir de todo,
+         so resta compilar (CONFIG_I2C_MUX + CONFIG_I2C_MUX_PCA954x=m),
+         o que volta a ser especifico da tua arvore de kernel."
+fi
 
-  Depois do arranque, verifica por esta ordem:
+# --------------------------------------------------------------------------
+step "2/5  Barramento I2C"
+ADDR_DEC="$((ADDR))"
+ADDR_2HEX="$(printf '%02x' "$ADDR_DEC")"
 
-    uname -r                        # confirma que arrancou o kernel novo
-    lsmod | grep pca954x            # modulo carregado?
-    dmesg | grep -i pca954          # o driver fez probe?
-    ls /dev/i2c-*                   # devem aparecer 8 barramentos novos
-    i2cdetect -l                    # mostra-os identificados como "i2c-mux"
+if [ -z "$BUS" ]; then
+    info "nenhum --bus indicado, a sondar todos os barramentos por $ADDR"
+    for dev in /sys/bus/i2c/devices/i2c-*; do
+        n="$(basename "$dev" | tr -dc '0-9')"
+        if i2cdetect -y "$n" 2>/dev/null | grep -qi -- "$ADDR_2HEX"; then
+            BUS="$n"
+            break
+        fi
+    done
+    [ -n "$BUS" ] || die "Nenhum barramento respondeu em $ADDR.
+         Lista os existentes com 'i2cdetect -l' e indica um com --bus N,
+         ou confirma que o chip esta bem ligado e alimentado."
+fi
+DEV="/sys/bus/i2c/devices/i2c-$BUS"
+[ -d "$DEV" ] || die "$DEV nao existe. 'i2cdetect -l' para ver os barramentos validos."
+ok "a usar /dev/i2c-$BUS"
 
-  Se lsmod nao mostrar nada, carrega a mao:  sudo modprobe i2c-mux-pca954x
-  Se so assim funcionar, acrescenta 'i2c-mux-pca954x' a /etc/modules.
+# --------------------------------------------------------------------------
+step "3/5  ${UNBIND:+Remover}${UNBIND:-Instanciar} dispositivo"
+INSTANCE_PATH="$DEV/$BUS-00$ADDR_2HEX"
+
+if [ "$UNBIND" -eq 1 ]; then
+    [ -e "$DEV/delete_device" ] || die "delete_device nao existe em $DEV."
+    echo "$ADDR" > "$DEV/delete_device" 2>/dev/null \
+        || die "Falha a remover $CHIP de i2c-$BUS/$ADDR. Estava mesmo instanciado?"
+    ok "instancia removida de i2c-$BUS/$ADDR"
+    exit 0
+fi
+
+if [ -e "$INSTANCE_PATH" ]; then
+    warn "ja existe uma instancia em $INSTANCE_PATH — nao volto a criar."
+else
+    echo "$CHIP $ADDR" > "$DEV/new_device" \
+        || die "Falha a escrever em $DEV/new_device.
+             Confirma endereco e barramento; ou instancia ja existe com outro nome."
+    ok "$CHIP instanciado em i2c-$BUS/$ADDR"
+fi
+
+# --------------------------------------------------------------------------
+step "4/5  Verificacao"
+sleep 0.3
+if dmesg | tail -n 50 | grep -qi "pca954"; then
+    ok "kernel confirma o probe (ver 'dmesg | grep -i pca954' para detalhe)"
+else
+    warn "nada recente em dmesg sobre pca954 — pode ser normal se o buffer ja rodou."
+fi
+
+N_NEW="$(ls /dev/i2c-* 2>/dev/null | wc -l)"
+info "barramentos i2c-dev actualmente visiveis: $N_NEW"
+ls /dev/i2c-* 2>/dev/null || true
+
+if [ -d "$INSTANCE_PATH" ]; then
+    CHANNELS="$(find "$INSTANCE_PATH" -maxdepth 1 -type d -name 'i2c-*' | wc -l)"
+    [ "$CHANNELS" -eq 8 ] && ok "8 canais criados sob $INSTANCE_PATH" \
+        || warn "esperava 8 canais, encontrei $CHANNELS. Confirma o chip/variante."
+else
+    warn "nao encontrei $INSTANCE_PATH para contar canais — confirma manualmente com 'ls /dev/i2c-*'."
+fi
+
+# --------------------------------------------------------------------------
+step "5/5  Persistencia (opcional)"
+if [ "$PERSIST" -eq 1 ]; then
+    UNIT=/etc/systemd/system/i2c-mux-pca9547.service
+    cat > "$UNIT" <<EOF
+[Unit]
+Description=Instancia o mux I2C $CHIP em i2c-$BUS/$ADDR
+After=sysinit.target
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo $CHIP $ADDR > $DEV/new_device'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=sysinit.target
+EOF
+    systemctl daemon-reload
+    systemctl enable i2c-mux-pca9547.service >/dev/null
+    ok "unidade systemd criada e activada: $UNIT
+         (o caminho /dev/i2c-$BUS assume-se estavel entre arranques;
+         confirma isso na tua placa antes de confiar cegamente nisto)"
+else
+    info "sem --persist: a instanciacao perde-se no proximo reboot.
+         Corre este script outra vez, ou repete com --persist."
+fi
+
+cat <<FIM
+
+  Feito. Verificacao rapida:
+
+    ls /dev/i2c-*                 # deviam aparecer mais 8 entradas
+    i2cdetect -l                  # os novos aparecem como "i2c-mux"
+    i2cdetect -y <N>               # sonda um dos canais novos, N e o numero do canal
+
+  Para desfazer:  sudo $0 --unbind --bus $BUS --addr $ADDR
 
 FIM
