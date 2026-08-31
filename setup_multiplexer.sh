@@ -30,7 +30,6 @@
 #   sudo ./setup_multiplexer.sh --bus 0 --persist  # + start at boot
 #   sudo ./setup_multiplexer.sh --unbind --bus 0   # remove the instance
 #   sudo ./setup_multiplexer.sh --unpersist        # remove the boot unit
-#   sudo ./setup_multiplexer.sh --force --bus 0    # instantiate without probing
 # ---------------------------------------------------------------------------
 set -euo pipefail
 
@@ -40,7 +39,6 @@ BUS=""
 PERSIST=0
 UNPERSIST=0
 UNBIND=0
-FORCE=0
 BOOT=0
 
 UNIT_NAME="i2c-mux-${CHIP}.service"
@@ -61,7 +59,6 @@ while [ $# -gt 0 ]; do
         --persist)   PERSIST=1; shift ;;
         --unpersist) UNPERSIST=1; shift ;;
         --unbind)    UNBIND=1; shift ;;
-        --force)     FORCE=1; shift ;;
         --boot)      BOOT=1; shift ;;
         -h|--help)
             sed -n '2,/^# ----/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
@@ -164,7 +161,7 @@ step "3/5  Probe and instantiate"
 
 if [ -e "$INSTANCE_PATH" ]; then
     ok "already instantiated at $INSTANCE_PATH — nothing to do"
-elif [ "$FORCE" -eq 0 ] && ! probe_addr "$BUS"; then
+elif ! probe_addr "$BUS"; then
     MSG="nothing answers at $ADDR on i2c-$BUS — the mux is not connected."
     if [ "$BOOT" -eq 1 ]; then
         # At boot this is a legitimate outcome, not an error:
@@ -173,8 +170,7 @@ elif [ "$FORCE" -eq 0 ] && ! probe_addr "$BUS"; then
         exit 0
     fi
     die "$MSG
-         Connect it and try again, or use --force to instantiate anyway
-         (that creates all 8 channels with no chip behind them)."
+         Connect it and try again."
 else
     echo "$CHIP $ADDR" > "$DEV/new_device" \
         || die "Failed to write to $DEV/new_device."
