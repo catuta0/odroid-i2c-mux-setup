@@ -75,7 +75,7 @@ ADDR_2HEX="$(printf '%02x' "$ADDR_DEC")"
 # including 'UU' (already claimed by a driver).
 probe_addr() {
     local bus="$1" out
-    out="$(i2cdetect -y "$bus" "$ADDR_DEC" "$ADDR_DEC" 2>/dev/null)" || return 1
+    out="$(i2cdetect -y -r "$bus" "$ADDR_DEC" "$ADDR_DEC" 2>/dev/null)" || return 1
     printf '%s\n' "$out" | tail -n +2 | sed 's/^[0-9a-fA-F]*://' \
         | grep -qiE "($ADDR_2HEX|UU)"
 }
