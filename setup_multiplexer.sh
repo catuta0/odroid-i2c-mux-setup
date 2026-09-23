@@ -95,12 +95,26 @@ ADDR_2HEX="$(printf '%02x' "$ADDR_DEC")"
 # Pure sysfs lookup: the kernel records the adapter as a child of the
 # controller that created it, so this needs no I2C traffic at all.
 resolve_pci_bus() {
-    local pci="$1" dev
+    local pci="$1" dev real rest
     for dev in /sys/bus/i2c/devices/i2c-*; do
         [ -e "$dev/new_device" ] || continue
-        case "$(readlink -f "$dev")/" in
-            */"$pci"/*) basename "$dev" | sed 's/^i2c-//'; return 0 ;;
+        real="$(readlink -f "$dev")"
+        case "$real/" in
+            */"$pci"/*) rest="${real#*/$pci/}" ;;
+            *) continue ;;
         esac
+        # The channels of an instantiated mux are adapters too, and they live
+        # UNDER the parent bus, so they match the same PCI device:
+        #   .../0000:00:15.1/i2c_designware.1/i2c-2              <- the bus
+        #   .../0000:00:15.1/i2c_designware.1/i2c-2/2-0070/i2c-9 <- a channel
+        # Keep only the root adapter: the one whose remaining path holds a
+        # single i2c-N component. (Without this the shell's alphabetical
+        # order can hand back i2c-10 instead of i2c-2.)
+        case "${rest#*i2c-}" in
+            *i2c-*) continue ;;
+        esac
+        basename "$dev" | sed 's/^i2c-//'
+        return 0
     done
     return 1
 }
