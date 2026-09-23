@@ -23,10 +23,28 @@
 #   channels in place until the next boot or until you run --unbind. Neither
 #   this method nor a device tree overlay detects hot removal.
 #
+# BUS NUMBERS ARE NOT STABLE:
+#   On x86 the i2c-N numbers are handed out in driver registration order and
+#   can differ from one boot to the next. What does NOT change is the PCI
+#   address of the controller the bus belongs to. Use --pci to name the
+#   controller instead of the bus; the number is resolved from sysfs at every
+#   run (no I2C traffic involved):
+#
+#     /sys/bus/pci/devices/<pci-addr>/.../i2c-N
+#
+#   Find yours with:
+#     for b in /sys/bus/i2c/devices/i2c-*; do \
+#         echo "$(basename $b) -> $(readlink -f $b)"; done
+#
+#   Prefer --pci over --bus with --persist: the unit stores whatever you gave
+#   it, and a stored bus number can point somewhere else after a reboot.
+#
 # Usage:
 #   sudo ./setup_multiplexer.sh                    # auto-detect the bus
 #   sudo ./setup_multiplexer.sh --bus 0            # force /dev/i2c-0
+#   sudo ./setup_multiplexer.sh --pci 0000:00:15.1 # bus of that controller
 #   sudo ./setup_multiplexer.sh --addr 0x71        # different chip address
+#   sudo ./setup_multiplexer.sh --pci 0000:00:15.1 --persist   # + at boot
 #   sudo ./setup_multiplexer.sh --bus 0 --persist  # + start at boot
 #   sudo ./setup_multiplexer.sh --unbind --bus 0   # remove the instance
 #   sudo ./setup_multiplexer.sh --unpersist        # remove the boot unit
@@ -36,6 +54,7 @@ set -euo pipefail
 CHIP="pca9547"
 ADDR="0x70"
 BUS=""
+PCI=""
 PERSIST=0
 UNPERSIST=0
 UNBIND=0
@@ -54,6 +73,7 @@ step() { printf '\n\033[1m== %s ==\033[0m\n' "$*"; }
 while [ $# -gt 0 ]; do
     case "$1" in
         --bus)       BUS="$2"; shift 2 ;;
+        --pci)       PCI="$2"; shift 2 ;;
         --addr)      ADDR="$2"; shift 2 ;;
         --chip)      CHIP="$2"; shift 2 ;;
         --persist)   PERSIST=1; shift ;;
@@ -70,6 +90,20 @@ done
 
 ADDR_DEC="$((ADDR))"
 ADDR_2HEX="$(printf '%02x' "$ADDR_DEC")"
+
+# Resolve the i2c-N number of the adapter that belongs to a PCI device.
+# Pure sysfs lookup: the kernel records the adapter as a child of the
+# controller that created it, so this needs no I2C traffic at all.
+resolve_pci_bus() {
+    local pci="$1" dev
+    for dev in /sys/bus/i2c/devices/i2c-*; do
+        [ -e "$dev/new_device" ] || continue
+        case "$(readlink -f "$dev")/" in
+            */"$pci"/*) basename "$dev" | sed 's/^i2c-//'; return 0 ;;
+        esac
+    done
+    return 1
+}
 
 # Probe a single address on one bus. Returns 0 if something answers,
 # including 'UU' (already claimed by a driver).
@@ -112,6 +146,22 @@ fi
 
 # --------------------------------------------------------------------------
 step "2/5  I2C bus"
+
+if [ -n "$PCI" ]; then
+    [ -z "$BUS" ] || die "--pci and --bus are mutually exclusive."
+    [ -d "/sys/bus/pci/devices/$PCI" ] \
+        || die "No PCI device $PCI. List them with: lspci -D"
+    # In --boot mode the driver may not have registered the adapter yet.
+    TRIES=1
+    [ "$BOOT" -eq 1 ] && TRIES=20
+    for _ in $(seq 1 "$TRIES"); do
+        BUS="$(resolve_pci_bus "$PCI")" && break
+        sleep 0.5
+    done
+    [ -n "$BUS" ] || die "PCI device $PCI has no I2C adapter under it.
+         Is the right driver bound? Check with: lspci -k -s $PCI"
+    ok "$PCI is i2c-$BUS on this boot"
+fi
 
 # In --boot mode the bus may not exist yet; give it a moment.
 if [ "$BOOT" -eq 1 ] && [ -n "$BUS" ]; then
@@ -187,15 +237,27 @@ i2cdetect -l 2>/dev/null | grep -i mux || warn "no mux adapter listed"
 # --------------------------------------------------------------------------
 step "5/5  Start at boot"
 if [ "$PERSIST" -eq 1 ]; then
+    # Store the PCI address when we have one: bus numbers can move
+    # between boots, the controller's PCI address cannot.
+    if [ -n "$PCI" ]; then
+        TARGET="--pci $PCI"
+        TARGET_DESC="the mux on PCI $PCI"
+    else
+        TARGET="--bus $BUS"
+        TARGET_DESC="i2c-$BUS"
+        warn "storing a fixed bus number (i2c-$BUS) in the unit.
+         That number can change across reboots. Prefer --pci; see --help."
+    fi
+
     cat > "$UNIT" <<EOF
 [Unit]
-Description=Instantiate $CHIP I2C mux at i2c-$BUS/$ADDR if present
+Description=Instantiate $CHIP at $TARGET_DESC/$ADDR if present
 After=systemd-udev-settle.service
 Wants=systemd-udev-settle.service
 
 [Service]
 Type=oneshot
-ExecStart=$SELF --boot --bus $BUS --addr $ADDR --chip $CHIP
+ExecStart=$SELF --boot $TARGET --addr $ADDR --chip $CHIP
 RemainAfterExit=yes
 
 [Install]
@@ -222,7 +284,7 @@ cat <<FIM
   To verify real switching (connect a sensor to one channel):
 
     i2cdetect -l              # channel numbers (chan_id 0..7)
-    sudo i2cdetect -y <N>     # sensor should show up on that channel only
+    sudo i2cdetect -y -r <N>  # sensor should show up on that channel only
 
   Undo:  sudo $SELF --unbind --bus $BUS
          sudo $SELF --unpersist
